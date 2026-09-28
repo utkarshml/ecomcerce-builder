@@ -1,0 +1,10 @@
+{
+  "name": "@framework/builder",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "echo 'Builder placeholder — Visual builder is Phase 4'",
+    "build": "echo 'Builder placeholder'",
+    "clean": "echo 'Builder placeholder'"
+  }
+}
