@@ -2,8 +2,8 @@ import { api } from './client';
 import type { ReleaseKind, ReleaseView } from './releases';
 
 /**
- * Browser side of a release upload: register it, send the file straight to Cloud
- * Storage (no size limit from the builder), then let the builder check it. Used by the
+ * Browser side of a release upload: register it, send the file to the builder (stored
+ * on its server), then let the builder check it. Used by the
  * Releases page, the Code step of the create-shop wizard, and a shop's Versions tab.
  */
 

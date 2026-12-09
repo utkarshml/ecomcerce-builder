@@ -12,7 +12,7 @@ import { getStoreTheme } from '@/lib/themes';
 
 const schema = z.object({
   name: z.string().trim().min(2, 'Give the store a name.').max(60),
-  // The address becomes part of Cloud Run, Secret Manager, Vercel and database names.
+  // The address becomes part of container, secret, Vercel and database names.
   slug: z
     .string()
     .regex(

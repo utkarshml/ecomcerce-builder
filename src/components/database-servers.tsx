@@ -146,7 +146,7 @@ export function DatabaseServers({
           </Field>
           <Field
             label="Backend region"
-            hint="The Cloud Run region closest to this server. Shops created on it start their backend there."
+            hint="Store backends run on this server."
           >
             <Select value={region} onChange={(event) => setRegion(event.target.value)}>
               {regions.map((item) => (

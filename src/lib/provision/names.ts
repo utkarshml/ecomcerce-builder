@@ -1,4 +1,4 @@
-/** Names of everything a store owns on Google Cloud and Vercel, derived from its address (slug). */
+/** Names of everything a store owns on this server and Vercel, derived from its address (slug). */
 export function resourceNames(slug: string) {
   return {
     service: `store-${slug}`,
@@ -15,5 +15,5 @@ export function resourceNames(slug: string) {
 export const envSecretName = (slug: string, variable: string): string =>
   `store-${slug}-env-${variable.toLowerCase().replace(/_/g, '-')}`;
 
-/** Labels on the store's Cloud Run resources and secrets; teardown finds secrets by `store`. */
+/** Labels on the store's containers and secrets; teardown finds secrets by `store`. */
 export const storeLabels = (slug: string) => ({ 'managed-by': 'framework-builder', store: slug });

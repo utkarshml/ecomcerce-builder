@@ -1,5 +1,5 @@
 import { updateStore, type StoreRow } from '../stores';
-import * as google from './google';
+import * as runtime from './runtime';
 import { corsEnv } from '../env';
 import { resourceNames } from './names';
 import * as vercel from './vercel';
@@ -98,12 +98,12 @@ export async function domainStatus(store: StoreRow): Promise<DomainStatus> {
 
 /** Adds the custom domain to the backend's allowed origins, unless it is there already. */
 async function allowDomainOnBackend(store: StoreRow): Promise<void> {
-  const service = await google.getService(store.region, resourceNames(store.slug).service);
+  const service = await runtime.getService(store.region, resourceNames(store.slug).service);
   if (!service) return;
   const wanted = corsEnv(store);
   const current = service.template.containers[0]?.env ?? [];
   const upToDate = Object.entries(wanted).every(([name, value]) =>
     current.some((entry) => entry.name === name && 'value' in entry && entry.value === value),
   );
-  if (!upToDate) await google.updateServiceEnv(service, wanted);
+  if (!upToDate) await runtime.updateServiceEnv(service, wanted);
 }

@@ -1,6 +1,8 @@
-import { encrypt, randomToken } from '../crypto';
+import { decrypt, encrypt, randomToken } from '../crypto';
 import { findDatabaseServer, serverUrl, shopDatabaseName } from '../database-servers';
-import { backendEnv, corsEnv, corsFrom, sameEnv, storefrontOwnEnv } from '../env';
+import { backendEnv, corsEnv, corsFrom, listEnvRows, sameEnv, storefrontOwnEnv } from '../env';
+import { saveRedis } from '../services';
+import { server } from '../settings';
 import { vercelRegionFor } from '../regions';
 import {
   refreshRelease,
@@ -10,10 +12,10 @@ import {
   type ReleaseRow,
 } from '../releases';
 import { deployableOverrides } from '../store-settings';
-import type { StorePatch, StoreRow } from '../stores';
+import { findStore, updateStore, type StorePatch, type StoreRow } from '../stores';
 import { getStoreTheme } from '../themes';
 import { adminUserExists, checkDatabase, ensureDatabase, readPublishableKey } from './database';
-import * as google from './google';
+import * as runtime from './runtime';
 import { resourceNames, storeLabels } from './names';
 import * as vercel from './vercel';
 
@@ -22,7 +24,7 @@ import * as vercel from './vercel';
  *
  * A step's `run` is called once per tick (the status page polls). It must return
  * quickly: slow work (migrations, container start, storefront build) is started on
- * Google Cloud or Vercel, and later ticks only check on it. `data` is the step's own
+ * this server (Docker) or Vercel, and later ticks only check on it. `data` is the step's own
  * memory between ticks. Every step can run again from scratch after a failure, so
  * each one reuses what an earlier attempt already created.
  */
@@ -69,7 +71,7 @@ const failed = (detail: string): StepOutcome => ({ status: 'failed', detail });
 async function backendImageFor(
   store: StoreRow,
 ): Promise<{ image: string } | { waiting: string } | { error: string }> {
-  if (!store.backend_release_id) return { image: await google.backendImage() };
+  if (!store.backend_release_id) return { image: await runtime.backendImage() };
   let release: ReleaseRow;
   try {
     release = await usableRelease(store.backend_release_id, 'backend', { allowBuilding: true });
@@ -85,14 +87,14 @@ async function backendImageFor(
       };
     if (fresh?.status !== 'ready')
       return {
-        waiting: `Waiting for backend release ${release.version} to finish building on Cloud Build.`,
+        waiting: `Waiting for backend release ${release.version} to finish building on this server.`,
       };
     release = (await usableRelease(release.id, 'backend'))!;
   }
   return { image: release.image! };
 }
 
-// --- Cloud Run job executions -----------------------------------------------------------
+// --- Setup job executions ---------------------------------------------------------------
 
 /** Starts the store's setup job and returns what a later tick needs to follow it. */
 async function startExecution(
@@ -100,7 +102,7 @@ async function startExecution(
   args?: string[],
   timeout?: string,
 ): Promise<Record<string, unknown>> {
-  const operation = await google.runJob(store.region, resourceNames(store.slug).job, args, timeout);
+  const operation = await runtime.runJob(store.region, resourceNames(store.slug).job, args, timeout);
   return { operation: operation.name, execution: operation.metadata?.name ?? null };
 }
 
@@ -110,29 +112,85 @@ async function executionResult(
   let executionName = data.execution as string | null;
   if (!executionName) {
     // The run call did not name its execution; the finished operation does.
-    const operation = await google.getOperation(data.operation as string);
+    const operation = await runtime.getOperation(data.operation as string);
     if (!operation.done) return 'running';
     if (operation.error) return 'failed';
     executionName = operation.response?.name ?? null;
     if (!executionName) return 'succeeded';
   }
-  const execution = await google.getExecution(executionName);
+  const execution = await runtime.getExecution(executionName);
   if ((execution.failedCount ?? 0) > 0 || (execution.cancelledCount ?? 0) > 0) return 'failed';
   if ((execution.succeededCount ?? 0) >= (execution.taskCount ?? 1)) return 'succeeded';
   return execution.completionTime ? 'failed' : 'running';
 }
 
 const jobLogsHint = (store: StoreRow) =>
-  `See the logs: ${google.consoleJobUrl(store.region, resourceNames(store.slug).job)}`;
+  `See the logs: ${runtime.consoleJobUrl(store.region, resourceNames(store.slug).job)}`;
 
 // --- Steps ------------------------------------------------------------------------------
+
+/**
+ * Copies one Postgres database into another with pg_dump and psql, in a one-off container
+ * on this server's Docker network (so it reaches framework-postgres as well as outside
+ * databases). A CA certificate, when given, is checked with full verification.
+ */
+const COPY_SCRIPT = `set -eu
+set -o pipefail
+url() {
+  if [ -n "$2" ]; then
+    printf '%s\\n' "$2" > "$3"
+    case "$1" in *\\?*) echo "$1&sslmode=verify-full&sslrootcert=$3" ;; *) echo "$1?sslmode=verify-full&sslrootcert=$3" ;; esac
+  else
+    echo "$1"
+  fi
+}
+SRC=$(url "$SOURCE_URL" "\${SOURCE_CA:-}" /tmp/source-ca.pem)
+DST=$(url "$TARGET_URL" "\${TARGET_CA:-}" /tmp/target-ca.pem)
+echo "Copying the shop's data..."
+# Older servers do not know PostgreSQL 17's transaction_timeout setting.
+pg_dump --no-owner --no-privileges "$SRC" | sed '/^SET transaction_timeout/d' | psql -X -q -o /dev/null -v ON_ERROR_STOP=1 "$DST"
+echo "Copied: $(psql -X -tA "$DST" -c "select count(*) from information_schema.tables where table_schema = 'public'") tables."
+`;
+
+/** Puts a shop whose data copy failed back on its old database, and starts its backend again. */
+async function abandonMove(store: StoreRow): Promise<void> {
+  const move = store.pending_move!;
+  await updateStore(store.id, {
+    database_url_enc: move.from_url_enc,
+    database_ca_cert: move.from_ca_cert,
+    database_server_id: move.from_server_id,
+    create_database: move.from_create_database,
+    pending_move: null,
+  });
+  const service = await runtime.getService(store.region, resourceNames(store.slug).service);
+  if (service && runtime.isPaused(service)) await runtime.resumeService(service);
+}
 
 const databaseStep: ProvisionStep = {
   key: 'database',
   title: 'Check the database',
   description:
-    "Create the shop's database on the chosen server (or connect to the one provided) and make sure the backend will be able to use it.",
-  async run({ store, databaseUrl }) {
+    "Create the shop's database on the chosen server (or connect to the one provided) and make sure the backend will be able to use it. When the shop moves to another database, copy its data there.",
+  async run({ store, databaseUrl, data }) {
+    const names = resourceNames(store.slug);
+    const move = store.pending_move;
+
+    // A data copy already running: follow it.
+    if (data.phase === 'copying' && move) {
+      const result = await runtime.getExecution(data.execution as string);
+      const logs = runtime.consoleJobUrl(store.region, `${names.job}-dbcopy`);
+      if (!result.completionTime)
+        return running('Copying the shop’s data to the new database. The shop is paused meanwhile.', data);
+      if (!result.succeededCount) {
+        await abandonMove(store);
+        return failed(
+          `Copying the data failed, so the shop stays on its old database and was started again. Logs: ${logs}`,
+        );
+      }
+      await updateStore(store.id, { pending_move: null });
+      return done('Data copied to the new database. Next: migrations, then the backend restarts on it.');
+    }
+
     let created = '';
     if (store.create_database) {
       const server = store.database_server_id
@@ -150,7 +208,52 @@ const databaseStep: ProvisionStep = {
           : `Database "${name}" was already on ${server.name}. `;
     }
     const check = await checkDatabase(databaseUrl, store.database_ca_cert);
-    if (!check.ok) return failed(check.error ?? 'The database check failed.');
+    if (!check.ok) {
+      if (move) await abandonMove(store);
+      return failed(
+        `${check.error ?? 'The database check failed.'}${move ? ' The shop stays on its old database.' : ''}`,
+      );
+    }
+
+    if (move?.copy) {
+      // Never copy over data: the target must still be empty.
+      if (check.tables) {
+        await abandonMove(store);
+        return failed(
+          `The new database is not empty (${check.tables} tables), so nothing was copied and the shop stays on its old database.`,
+        );
+      }
+      // Stop the backend first, so no order is written to the old database after the copy.
+      const service = await runtime.getService(store.region, names.service);
+      if (service && !runtime.isPaused(service)) {
+        const paused = await runtime.waitForOperation(
+          (await runtime.pauseService(service)).name,
+          40_000,
+        );
+        if (paused.error) return failed(`Could not pause the backend: ${paused.error.message}`);
+      }
+      const execution = await runtime.runTask(`${names.job}-dbcopy`, {
+        image: 'postgres:17-alpine',
+        cmd: ['sh', '-c', COPY_SCRIPT],
+        env: {
+          SOURCE_URL: decrypt(move.from_url_enc),
+          SOURCE_CA: move.from_ca_cert ?? '',
+          TARGET_URL: databaseUrl,
+          TARGET_CA: store.database_ca_cert ?? '',
+        },
+        labels: storeLabels(store.slug),
+        timeoutSeconds: 3600,
+      });
+      return running(`${created}Copying the shop’s data to the new database. The shop is paused meanwhile.`, {
+        phase: 'copying',
+        execution,
+      });
+    }
+    if (move) {
+      // The new database already holds the shop's data (e.g. a restored backup).
+      await updateStore(store.id, { pending_move: null });
+    }
+
     const state = check.hasMedusaSchema
       ? 'existing Medusa data will be kept'
       : check.tables
@@ -166,17 +269,27 @@ const secretsStep: ProvisionStep = {
   key: 'secrets',
   title: 'Store credentials',
   description:
-    'Save the database URL and newly generated signing secrets in Google Secret Manager.',
+    "Save the database URL and newly generated signing secrets in the builder's encrypted secret store on this server.",
   async run({ store, databaseUrl }) {
     const names = resourceNames(store.slug);
-    await google.putSecret(names.databaseUrlSecret, databaseUrl);
+    await runtime.putSecret(names.databaseUrlSecret, databaseUrl);
     if (store.database_ca_cert)
-      await google.putSecret(names.databaseCaSecret, `${store.database_ca_cert.trim()}\n`);
-    await google.putSecret(names.jwtSecret, randomToken(48), { keepExisting: true });
-    await google.putSecret(names.cookieSecret, randomToken(48), { keepExisting: true });
-    return done(
-      'Saved in Secret Manager; the builder keeps only an encrypted copy of the database URL.',
-    );
+      await runtime.putSecret(names.databaseCaSecret, `${store.database_ca_cert.trim()}\n`);
+    await runtime.putSecret(names.jwtSecret, randomToken(48), { keepExisting: true });
+    await runtime.putSecret(names.cookieSecret, randomToken(48), { keepExisting: true });
+
+    // Every new shop gets its own database on this server's Redis, with caching on,
+    // unless it already has a Redis (chosen on the Environment tab). Only on first setup:
+    // a shop that runs without Redis keeps doing so when this step runs again.
+    let redis = '';
+    const hasRedis = (await listEnvRows(store.id, 'backend')).some((row) => row.name === 'REDIS_URL');
+    if (!store.backend_url && !hasRedis && server.sharedRedisUrl()) {
+      const check = await saveRedis(store, 'shared', undefined, true);
+      if (!check.ok) return failed(`Could not set up Redis for the shop: ${check.error}`);
+      const fresh = await findStore(store.id);
+      redis = ` Redis: database ${fresh?.redis_db} on this server, with caching.`;
+    }
+    return done(`Saved, encrypted, in the secret store on this server.${redis}`);
   },
 };
 
@@ -194,9 +307,9 @@ const migrateStep: ProvisionStep = {
       if ('waiting' in wanted) return running(wanted.waiting, {});
       const { image } = wanted;
       const env = await backendEnv(store);
-      const job = await google.getJob(store.region, names.job);
+      const job = await runtime.getJob(store.region, names.job);
       if (!job) {
-        const operation = await google.createJob(store.region, names.job, {
+        const operation = await runtime.createJob(store.region, names.job, {
           image,
           args: ['db:migrate'],
           env,
@@ -210,7 +323,7 @@ const migrateStep: ProvisionStep = {
       const current = job.template.template.containers[0];
       if (current?.image !== image || !sameEnv(current?.env ?? [], env)) {
         // A new backend version (or changed variables) migrates with the new code.
-        const operation = await google.updateJob(job, { image, env });
+        const operation = await runtime.updateJob(job, { image, env });
         return running('Pointing the migration job at the selected version.', {
           phase: 'creating',
           operation: operation.name,
@@ -223,7 +336,7 @@ const migrateStep: ProvisionStep = {
     }
 
     if (data.phase === 'creating') {
-      const operation = await google.getOperation(data.operation as string);
+      const operation = await runtime.getOperation(data.operation as string);
       if (!operation.done) return running('Preparing the migration job.', data);
       if (operation.error)
         return failed(`The migration job could not be prepared: ${operation.error.message}`);
@@ -321,7 +434,7 @@ const catalogStep: ProvisionStep = {
 const backendStep: ProvisionStep = {
   key: 'backend',
   title: 'Start the backend container',
-  description: `Start this store's own Medusa backend on Google Cloud Run (or move it to the selected version).`,
+  description: `Start this store's own Medusa backend in a container on this server (or move it to the selected version).`,
   async run({ store, data }) {
     const names = resourceNames(store.slug);
 
@@ -330,42 +443,42 @@ const backendStep: ProvisionStep = {
       if ('error' in wanted) return failed(wanted.error);
       if ('waiting' in wanted) return running(wanted.waiting, {});
       const { image } = wanted;
-      const service = await google.getService(store.region, names.service);
+      const service = await runtime.getService(store.region, names.service);
       if (!service) {
-        const operation = await google.createService(store.region, names.service, {
+        const operation = await runtime.createService(store.region, names.service, {
           image,
           env: await backendEnv(store),
           labels: storeLabels(store.slug),
         });
-        return running('Starting the container. The first start takes about a minute.', {
+        return running('Starting the container and waiting for it to answer. This takes about a minute.', {
           operation: operation.name,
         });
       }
       const env = [...(await backendEnv(store)), ...corsFrom(service)];
       const current = service.template.containers[0];
       if (current?.image !== image || !sameEnv(current?.env ?? [], env)) {
-        const operation = await google.updateServiceContainer(service, { image, env });
-        return running('Moving the container to the selected version.', {
+        const operation = await runtime.updateServiceContainer(service, { image, env });
+        return running('Starting the selected version; the current container keeps serving until it answers.', {
           operation: operation.name,
         });
       }
     }
 
     if (data.operation) {
-      const operation = await google.getOperation(data.operation as string);
+      const operation = await runtime.getOperation(data.operation as string);
       if (!operation.done)
         return running('Starting the container. This takes about a minute.', data);
       if (operation.error) {
         return failed(
-          `The backend did not start: ${operation.error.message} Logs: ${google.consoleServiceUrl(store.region, names.service)}`,
+          `The backend did not start: ${operation.error.message}`,
         );
       }
     }
 
-    await google.allowPublicAccess(store.region, names.service);
-    const service = await google.getService(store.region, names.service);
+    await runtime.allowPublicAccess(store.region, names.service);
+    const service = await runtime.getService(store.region, names.service);
     const url = service?.urls?.[0] ?? service?.uri;
-    if (!url) return failed('The backend started but Cloud Run reported no URL for it.');
+    if (!url) return failed('The backend started but has no public address.');
     return done(`Running at ${url}`, { backend_url: url });
   },
 };
@@ -537,8 +650,8 @@ const corsStep: ProvisionStep = {
   description: 'Tell the backend which addresses its storefront and admin are served from.',
   async run({ store, data }) {
     if (!data.operation) {
-      const service = await google.getService(store.region, resourceNames(store.slug).service);
-      if (!service) return failed('The backend service was not found on Cloud Run.');
+      const service = await runtime.getService(store.region, resourceNames(store.slug).service);
+      if (!service) return failed('The backend container was not found on this server.');
       // A redeploy usually changes nothing here; skip the needless backend restart.
       const wanted = corsEnv(store);
       const current = service.template.containers[0]?.env ?? [];
@@ -547,10 +660,10 @@ const corsStep: ProvisionStep = {
       );
       if (upToDate)
         return done('The backend already accepts requests from the storefront and the admin.');
-      const operation = await google.updateServiceEnv(service, wanted);
+      const operation = await runtime.updateServiceEnv(service, wanted);
       return running('Updating the backend.', { operation: operation.name });
     }
-    const operation = await google.getOperation(data.operation as string);
+    const operation = await runtime.getOperation(data.operation as string);
     if (!operation.done) return running('Updating the backend.', data);
     if (operation.error)
       return failed(`The backend could not be updated: ${operation.error.message}`);

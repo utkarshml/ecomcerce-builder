@@ -29,7 +29,7 @@ export function gitDeploysConfigured(): boolean {
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
   const token = vercelSettings.token();
-  if (!token) throw new Error('VERCEL_TOKEN is not set. See apps/builder/.env.example.');
+  if (!token) throw new Error('VERCEL_TOKEN is not set. See .env.example.');
 
   const url = new URL(`https://api.vercel.com${path}`);
   const teamId = vercelSettings.teamId();
@@ -119,7 +119,8 @@ export async function ensureProject(input: {
     name: input.name,
     framework: 'nextjs',
     rootDirectory: input.rootDirectory,
-    gitRepository: { type: 'github', repo: vercelSettings.repo() },
+    // Only for Git deploys; a project fed with uploaded releases has no repository.
+    ...(vercelSettings.repo() ? { gitRepository: { type: 'github', repo: vercelSettings.repo() } } : {}),
     // Vercel refuses this together with resourceConfig.functionDefaultRegions; one is enough.
     serverlessFunctionRegion: input.functionRegion,
   });
@@ -260,7 +261,7 @@ export async function createFileDeployment(
 /** Stores one file with Vercel, addressed by its SHA-1. */
 export async function uploadFile(file: DeploymentFile): Promise<void> {
   const token = vercelSettings.token();
-  if (!token) throw new Error('VERCEL_TOKEN is not set. See apps/builder/.env.example.');
+  if (!token) throw new Error('VERCEL_TOKEN is not set. See .env.example.');
   const url = new URL('https://api.vercel.com/v2/files');
   const teamId = vercelSettings.teamId();
   if (teamId) url.searchParams.set('teamId', teamId);

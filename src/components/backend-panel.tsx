@@ -28,8 +28,8 @@ const STATE_TEXT: Record<BackendState, string> = {
   paused:
     'The store is switched off: its API and admin answer with an error and no container runs. All data is kept.',
   updating: 'The change is being applied. Starting a container can take up to half a minute.',
-  error: 'Cloud Run could not start the container.',
-  missing: 'There is no backend container for this store on Cloud Run.',
+  error: 'The backend container keeps stopping.',
+  missing: 'There is no backend container for this store on this server.',
 };
 
 /** Shows the live state of a store's backend container and lets the owner pause, resume or restart it. */
@@ -138,7 +138,7 @@ export function BackendPanel({ storeId }: { storeId: string }) {
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 text-sm font-medium text-indigo-600 hover:underline"
               >
-                Logs on Google Cloud
+                Backend logs
                 <ExternalLink className="size-3.5" aria-hidden />
               </a>
             </div>

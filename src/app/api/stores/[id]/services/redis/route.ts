@@ -5,9 +5,13 @@ import { findStore } from '@/lib/stores';
 
 const schema = z.object({
   action: z.enum(['test', 'save']),
+  // 'shared': this server's Redis, on a database number the builder assigns; 'external': `url`.
+  mode: z.enum(['shared', 'external']).default('external'),
   // Empty keeps the saved connection string.
   url: z.string().max(2048).optional(),
   cache: z.boolean().default(false),
+  // Copy the keys in the shop's current Redis to the new one.
+  copy: z.boolean().default(false),
 });
 
 /** Tests, or tests and saves, the shop's Redis. */
@@ -21,8 +25,8 @@ export function POST(request: Request, context: { params: Promise<{ id: string }
 
     const check =
       body.data.action === 'save'
-        ? await saveRedis(store, body.data.url, body.data.cache)
-        : await testRedis(store, body.data.url);
+        ? await saveRedis(store, body.data.mode, body.data.url, body.data.cache, body.data.copy)
+        : await testRedis(store, body.data.mode, body.data.url);
     return ok({ check, services: await servicesView(store.id) });
   });
 }

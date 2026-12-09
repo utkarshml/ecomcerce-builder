@@ -258,7 +258,7 @@ export function StoreWizard({
           <div className="space-y-6">
             <Heading
               title="Code"
-              text="The frontend and backend this shop runs. Pick versions already uploaded, or upload them here: the frontend is built on Vercel, the backend on Google Cloud Build."
+              text="The frontend and backend this shop runs. Pick versions already uploaded, or upload them here: the frontend is built on Vercel, the backend on this server."
             />
             <ReleasePicker
               kind="storefront"
@@ -283,7 +283,7 @@ export function StoreWizard({
                 setBackends((current) => [release, ...current]);
                 setBackend(release.id);
               }}
-              defaultOption={`Same image as the “${referenceService}” service`}
+              defaultOption={`Default image (${referenceService})`}
             />
             <div>
               <p className="text-sm font-medium text-zinc-800">Starting catalog</p>
@@ -405,7 +405,7 @@ export function StoreWizard({
 
             <Field
               label="Backend region"
-              hint="Pick the region closest to the database. The backend sends many small queries for every request, so distance to the database is what makes a shop slow."
+              hint="Store backends run as containers on this server. Keep the database on (or near) it: the backend sends many small queries for every request."
             >
               <Select value={region} onChange={(event) => setRegion(event.target.value)}>
                 {regions.map((item) => (
@@ -473,7 +473,7 @@ export function StoreWizard({
               <Row
                 label="Backend"
                 value={
-                  selectedBackend ? releaseLabel(selectedBackend) : `Image of “${referenceService}”`
+                  selectedBackend ? releaseLabel(selectedBackend) : `Default image (${referenceService})`
                 }
                 mono
               />

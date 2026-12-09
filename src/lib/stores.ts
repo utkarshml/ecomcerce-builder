@@ -10,6 +10,16 @@ export type StepStatus = 'pending' | 'running' | 'done' | 'failed';
  * A row of builder_stores. Stores belong to the team, not to one account: `owner_id`
  * only records who created the store. Secrets stay encrypted until a step needs them.
  */
+/** Where a moving shop's data comes from; enough to go back if the copy fails. */
+export interface PendingMove {
+  /** Copy the data (true), or the target already holds it (false). */
+  copy: boolean;
+  from_url_enc: string;
+  from_ca_cert: string | null;
+  from_server_id: string | null;
+  from_create_database: boolean;
+}
+
 export interface StoreRow {
   id: string;
   owner_id: string;
@@ -36,6 +46,10 @@ export interface StoreRow {
   custom_domain: string | null;
   /** The backend is switched off: it keeps its data but answers no requests. */
   paused: boolean;
+  /** Database number on the shared Redis, or null. */
+  redis_db: number | null;
+  /** A database move in progress (see provision/engine.ts moveDatabase). */
+  pending_move: PendingMove | null;
   /** The backend release the shop runs; null = the image of the reference backend service. */
   backend_release_id: string | null;
   /** The storefront release the shop runs; null = built from the Git branch. */
@@ -188,6 +202,11 @@ const STORE_COLUMNS = new Set([
   'storefront_release_id',
   'theme',
   'catalog',
+  'database_url_enc',
+  'database_ca_cert',
+  'database_server_id',
+  'create_database',
+  'pending_move',
 ]);
 
 export type StorePatch = Partial<
@@ -206,6 +225,11 @@ export type StorePatch = Partial<
     | 'storefront_release_id'
     | 'theme'
     | 'catalog'
+    | 'database_url_enc'
+    | 'database_ca_cert'
+    | 'database_server_id'
+    | 'create_database'
+    | 'pending_move'
   >
 >;
 

@@ -2,13 +2,13 @@ import { DatabaseServers } from '@/components/database-servers';
 import { requireUser } from '@/lib/auth';
 import { listDatabaseServers } from '@/lib/database-servers';
 import { BACKEND_REGIONS, isBackendRegion } from '@/lib/regions';
-import { gcp } from '@/lib/settings';
+import { server } from '@/lib/settings';
 
 export const metadata = { title: 'Databases · Store Builder' };
 
 export default async function DatabasesPage() {
   await requireUser();
-  const preferredRegion = gcp.defaultRegion();
+  const preferredRegion = server.defaultRegion();
 
   return (
     <div>

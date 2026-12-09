@@ -4,7 +4,7 @@ import { Client, type ClientConfig } from 'pg';
 
 /**
  * Checks on the database an owner brings. They run from the builder, but they are
- * written to predict what the store's backend will meet on Cloud Run: the same TLS
+ * written to predict what the store's backend will meet in its container: the same TLS
  * rules as apps/backend/medusa-config.ts, and no IPv6.
  */
 
@@ -63,8 +63,10 @@ const isRealIpv6 = (address: string, family: number) =>
   family === 6 && !address.toLowerCase().startsWith('64:ff9b:');
 
 async function hostProblem(host: string): Promise<string | undefined> {
-  if (LOCAL_HOSTS.has(host) || /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) {
-    return 'This address only exists on your own network. The store backend runs on Google Cloud, so the database must be reachable from the internet.';
+  // Store backends run in containers on this server: private addresses and the Docker
+  // network's names (framework-postgres) work, but localhost would be the container itself.
+  if (['localhost', '127.0.0.1', '::1', '[::1]'].includes(host)) {
+    return 'Inside the store backend container, localhost is the container itself. Use framework-postgres for the database on this server, or host.docker.internal for one installed directly on it.';
   }
   if (isIP(host)) {
     return isIP(host) === 6

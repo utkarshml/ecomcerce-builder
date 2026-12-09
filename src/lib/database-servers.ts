@@ -12,7 +12,7 @@ export interface DatabaseServerRow {
   /** Connection string to any database on the server, with a user that may create databases. Encrypted. */
   url_enc: string;
   ca_cert: string | null;
-  /** The Cloud Run region closest to this server; preselected for shops created on it. */
+  /** Where shops created on it run their backend (always 'local': this server). */
   region: string;
   created_at: Date;
 }

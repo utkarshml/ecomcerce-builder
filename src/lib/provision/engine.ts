@@ -1,6 +1,8 @@
-import { decrypt } from '../crypto';
+import { decrypt, encrypt } from '../crypto';
+import { findDatabaseServer, serverUrl, shopDatabaseName, shopDatabaseUrl } from '../database-servers';
+import { checkDatabase, checkDatabaseServer, databaseExists } from './database';
 import { query, withClient } from '../db';
-import { findStore, listSteps, loadStoreView, updateStore, type StoreView } from '../stores';
+import { findStore, listSteps, loadStoreView, updateStore, type StoreRow, type StoreView } from '../stores';
 import { ReleaseError, usableRelease, type ReleaseRow } from '../releases';
 import { getProvisionStep, type StepOutcome } from './steps';
 import { gitDeploysConfigured } from './vercel';
@@ -95,6 +97,8 @@ export const RERUN = {
   storefront: ['storefront', 'domain', 'connect'],
   /** Loading regions or demo data into a running shop. */
   catalog: ['catalog'],
+  /** Another database: copy the data if asked, migrate it, restart the backend on it. */
+  database: ['database', 'secrets', 'migrate', 'backend', 'connect'],
 } as const;
 
 /**
@@ -231,4 +235,128 @@ export async function retryStore(storeId: string): Promise<StoreView | null> {
     await updateStore(store.id, { status: 'provisioning' });
   }
   return loadStoreView(storeId);
+}
+
+/** Runs the backend's database migrations again (e.g. after a manual change to the database). */
+export const runMigrations = (storeId: string) => rerunSteps(storeId, ['migrate']);
+
+export interface DatabaseTarget {
+  /** A saved database server: the shop gets its own database on it, named after it. */
+  serverId?: string;
+  /** Or any Postgres connection string. */
+  url?: string;
+  caCert?: string | null;
+}
+
+/** Where a target points, checked: the URL the shop would use and how its database looks now. */
+export async function resolveDatabaseTarget(
+  store: StoreRow,
+  target: DatabaseTarget,
+): Promise<
+  | { ok: false; error: string }
+  | {
+      ok: true;
+      url: string;
+      caCert: string | null;
+      serverId: string | null;
+      label: string;
+      /** The database does not exist yet; setup creates it on the server. */
+      willCreate: boolean;
+      tables: number;
+      hasMedusaSchema: boolean;
+    }
+> {
+  if (target.serverId) {
+    const server = await findDatabaseServer(target.serverId);
+    if (!server) return { ok: false, error: 'That database server is no longer saved.' };
+    const check = await checkDatabaseServer(serverUrl(server), server.ca_cert);
+    if (!check.ok) return { ok: false, error: `${server.name}: ${check.error}` };
+    const name = shopDatabaseName(store.slug);
+    const url = shopDatabaseUrl(server, store.slug);
+    const exists = await databaseExists(serverUrl(server), server.ca_cert, name);
+    const inside = exists ? await checkDatabase(url, server.ca_cert) : null;
+    if (inside && !inside.ok) return { ok: false, error: inside.error ?? 'The check failed.' };
+    return {
+      ok: true,
+      url,
+      caCert: server.ca_cert,
+      serverId: server.id,
+      label: `database "${name}" on ${server.name}`,
+      willCreate: !exists,
+      tables: inside?.tables ?? 0,
+      hasMedusaSchema: inside?.hasMedusaSchema ?? false,
+    };
+  }
+  if (!target.url?.trim()) return { ok: false, error: 'Choose a server or paste a connection string.' };
+  const url = target.url.trim();
+  const caCert = target.caCert?.trim() || null;
+  const check = await checkDatabase(url, caCert);
+  if (!check.ok) return { ok: false, error: check.error ?? 'The database check failed.' };
+  return {
+    ok: true,
+    url,
+    caCert,
+    serverId: null,
+    label: `database "${check.database}" at ${check.host}`,
+    willCreate: false,
+    tables: check.tables ?? 0,
+    hasMedusaSchema: check.hasMedusaSchema ?? false,
+  };
+}
+
+/**
+ * Moves a shop to another database. With `copy`, its data is copied there (the target
+ * must be empty) while the backend is paused; without, the target must already hold the
+ * shop's data. Either way the shop then runs migrations on it and the backend restarts
+ * on it. The old database is left as it was.
+ */
+export async function moveDatabase(
+  storeId: string,
+  target: DatabaseTarget,
+  copy: boolean,
+): Promise<StoreView | null> {
+  const store = await findStore(storeId);
+  if (!store) return null;
+  if (!store.backend_url)
+    throw new StoreActionError('The shop has no backend yet. Finish its setup first.');
+  if (store.pending_move) throw new StoreActionError('A database move is already in progress.');
+
+  const resolved = await resolveDatabaseTarget(store, target);
+  if (!resolved.ok) throw new StoreActionError(resolved.error);
+  if (resolved.url === decrypt(store.database_url_enc))
+    throw new StoreActionError('The shop already uses this database.');
+  if (copy && resolved.tables > 0)
+    throw new StoreActionError(
+      `The ${resolved.label} is not empty (${resolved.tables} tables). Data is only copied into an empty database.`,
+    );
+  if (!copy && !resolved.hasMedusaSchema)
+    throw new StoreActionError(
+      `The ${resolved.label} holds no shop data. Choose "copy this shop's data" instead.`,
+    );
+
+  const previous = {
+    database_url_enc: store.database_url_enc,
+    database_ca_cert: store.database_ca_cert,
+    database_server_id: store.database_server_id,
+    create_database: store.create_database,
+  };
+  await updateStore(store.id, {
+    database_url_enc: encrypt(resolved.url),
+    database_ca_cert: resolved.caCert,
+    database_server_id: resolved.serverId,
+    create_database: resolved.serverId !== null,
+    pending_move: {
+      copy,
+      from_url_enc: store.database_url_enc,
+      from_ca_cert: store.database_ca_cert,
+      from_server_id: store.database_server_id,
+      from_create_database: store.create_database,
+    },
+  });
+  try {
+    return await rerunSteps(storeId, RERUN.database);
+  } catch (error) {
+    await updateStore(store.id, { ...previous, pending_move: null });
+    throw error;
+  }
 }

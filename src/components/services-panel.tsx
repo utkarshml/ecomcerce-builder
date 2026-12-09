@@ -3,7 +3,7 @@
 import { CheckCircle2, LoaderCircle, Save, Trash2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { api, errorMessage } from '@/lib/client';
-import type { ServicesView } from '@/lib/services';
+import type { RedisMode, ServicesView } from '@/lib/services';
 import { Button, Card, Field, Input, Notice } from './ui';
 
 interface Check {
@@ -34,6 +34,7 @@ export function ServicesPanel({
       <RedisForm
         storeId={storeId}
         current={services.redis}
+        sharedAvailable={services.sharedRedis}
         onChange={(next) => (setServices(next), onSaved())}
       />
     </div>
@@ -279,17 +280,28 @@ function BucketForm({
 function RedisForm({
   storeId,
   current,
+  sharedAvailable,
   onChange,
 }: {
   storeId: string;
   current: ServicesView['redis'];
+  sharedAvailable: boolean;
   onChange: (services: ServicesView) => void;
 }) {
+  const [mode, setMode] = useState<RedisMode>(
+    current?.mode ?? (sharedAvailable ? 'shared' : 'external'),
+  );
   const [url, setUrl] = useState('');
   const [cache, setCache] = useState(current?.cache ?? true);
+  const [copy, setCopy] = useState(true);
   const [pending, setPending] = useState<'test' | 'save' | 'remove' | null>(null);
   const [check, setCheck] = useState<Check | null>(null);
   const [savedText, setSavedText] = useState<string | null>(null);
+  // Saving moves the shop to another Redis: its keys can come along.
+  const switching =
+    current !== null && (mode !== current.mode || (mode === 'external' && url.trim() !== ''));
+  // A saved external connection string can be kept by leaving the field empty.
+  const keepsSavedUrl = current?.mode === 'external';
 
   async function send(action: 'test' | 'save') {
     setPending(action);
@@ -298,11 +310,22 @@ function RedisForm({
     try {
       const result = await api<{ check: Check; services: ServicesView }>(
         `/api/stores/${storeId}/services/redis`,
-        { body: { action, url, cache } },
+        {
+          body: {
+            action,
+            mode,
+            url: mode === 'external' ? url : undefined,
+            cache,
+            copy: switching && copy,
+          },
+        },
       );
       setCheck(result.check);
       if (action === 'save' && result.check.ok) {
-        setSavedText('Saved. Restart the backend (below) to start using it.');
+        const copied = (result.check as Check & { copied?: number }).copied;
+        setSavedText(
+          `Saved${copied !== undefined ? `, ${copied} keys copied` : ''}. Restart the backend (below) to start using it.`,
+        );
         setUrl('');
         onChange(result.services);
       }
@@ -330,19 +353,28 @@ function RedisForm({
     }
   }
 
+  const status = !current
+    ? null
+    : current.mode === 'shared'
+      ? `This server's Redis, database ${current.database}`
+      : current.host;
+
   return (
     <Card>
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-base font-semibold">Redis</h2>
-        {current ? (
-          <span className="text-sm text-emerald-700">Connected: {current.host}</span>
+        {status ? (
+          <span className="text-sm text-emerald-700">
+            Connected: {status}
+            {current?.cache ? ' · caching on' : ''}
+          </span>
         ) : (
           <span className="text-sm text-zinc-500">Not connected</span>
         )}
       </div>
       <p className="mt-1 text-sm leading-6 text-zinc-500">
-        Optional. The backend uses it for sessions, workflows and locks, and can cache store queries
-        in it. Pick one close to the backend region: every request talks to it.
+        The backend uses it for sessions, workflows and locks, and can cache store queries in it,
+        which makes product and category pages much faster under load.
       </p>
       <form
         className="mt-4 space-y-4"
@@ -351,23 +383,63 @@ function RedisForm({
           void send('save');
         }}
       >
-        <Field
-          label="Connection string"
-          hint={
-            current
-              ? 'Saved. Leave empty to keep it, or paste a new one.'
-              : 'For example rediss://default:password@host:6379'
-          }
-        >
-          <Input
-            type="password"
-            value={url}
-            onChange={(event) => setUrl(event.target.value)}
-            autoComplete="off"
-            placeholder={current ? '••••••••' : 'rediss://…'}
-            required={!current}
-          />
-        </Field>
+        <fieldset className="space-y-2">
+          <label
+            className={`flex items-start gap-2 text-sm ${sharedAvailable ? 'text-zinc-800' : 'text-zinc-400'}`}
+          >
+            <input
+              type="radio"
+              name="redis-mode"
+              className="mt-0.5 size-4"
+              checked={mode === 'shared'}
+              disabled={!sharedAvailable}
+              onChange={() => setMode('shared')}
+            />
+            <span>
+              <span className="font-medium">This server&apos;s Redis</span>
+              <span className="block text-zinc-500">
+                {sharedAvailable
+                  ? 'The builder gives this shop a database of its own, so no other shop shares its cache or jobs.'
+                  : 'Not set up on this builder (SHARED_REDIS_URL).'}
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2 text-sm text-zinc-800">
+            <input
+              type="radio"
+              name="redis-mode"
+              className="mt-0.5 size-4"
+              checked={mode === 'external'}
+              onChange={() => setMode('external')}
+            />
+            <span>
+              <span className="font-medium">Another Redis</span>
+              <span className="block text-zinc-500">
+                Your own Redis, e.g. Upstash or Redis Cloud. Give each shop its own database or
+                instance.
+              </span>
+            </span>
+          </label>
+        </fieldset>
+        {mode === 'external' ? (
+          <Field
+            label="Connection string"
+            hint={
+              keepsSavedUrl
+                ? 'Saved. Leave empty to keep it, or paste a new one.'
+                : 'For example rediss://default:password@host:6379/0'
+            }
+          >
+            <Input
+              type="password"
+              value={url}
+              onChange={(event) => setUrl(event.target.value)}
+              autoComplete="off"
+              placeholder={keepsSavedUrl ? '••••••••' : 'rediss://…'}
+              required={!keepsSavedUrl}
+            />
+          </Field>
+        ) : null}
         <label className="inline-flex items-center gap-2 text-sm text-zinc-700">
           <input
             type="checkbox"
@@ -377,6 +449,22 @@ function RedisForm({
           />
           Cache product lists and other store queries in Redis
         </label>
+        {switching ? (
+          <label className="flex items-start gap-2 text-sm text-zinc-700">
+            <input
+              type="checkbox"
+              checked={copy}
+              onChange={(event) => setCopy(event.target.checked)}
+              className="mt-0.5 size-4"
+            />
+            <span>
+              Copy the data in the current Redis to the new one
+              <span className="block text-zinc-500">
+                Queued jobs and sessions come along. The cache would refill by itself anyway.
+              </span>
+            </span>
+          </label>
+        ) : null}
         <Result check={check} savedText={savedText} />
         <div className="flex flex-wrap items-center gap-3">
           <Button

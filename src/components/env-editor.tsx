@@ -29,7 +29,7 @@ const toRows = (view: EnvView, target: EnvTarget): Row[] =>
 const COPY: Record<EnvTarget, { title: string; text: string }> = {
   backend: {
     title: 'Backend variables',
-    text: 'Passed to the shop’s backend container and its migration job. Mark keys and passwords as secret: they are stored in Google Secret Manager and never shown again.',
+    text: 'Passed to the shop’s backend container and its migration job. Mark keys and passwords as secret: they are stored encrypted on the server and never shown again.',
   },
   storefront: {
     title: 'Storefront variables',

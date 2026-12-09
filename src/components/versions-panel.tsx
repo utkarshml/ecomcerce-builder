@@ -105,14 +105,14 @@ export function VersionsPanel(props: VersionsPanelProps) {
         {...card('backend')}
         title="Backend version"
         text="Deploying runs the release's migrations on this shop's database, then moves the container to the new code. Data is kept. Takes a few minutes."
-        uploadText="The upload is built into a container image on Cloud Build (about 5 minutes), then deployed to this shop: its migrations run first, then the container moves to the new code."
+        uploadText="The upload is built into a container image on this server (about 5 minutes), then deployed to this shop: its migrations run first, then the container moves to the new code."
         deployLabel="Deploy backend version"
         value={backend}
         onChange={setBackend}
         canDeploy={backend !== (props.backendReleaseId ?? 'default')}
         onDeploy={() => deploy('backend', backend)}
       >
-        <option value="default">Same image as the “{props.referenceService}” service</option>
+        <option value="default">Default image ({props.referenceService})</option>
         {withUploads('backend', props.backendReleases).map((release) => (
           <option key={release.id} value={release.id}>
             {label(release)}

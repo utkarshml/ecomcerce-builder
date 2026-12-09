@@ -2,7 +2,7 @@ import { notFound } from 'next/navigation';
 import { VersionsPanel, type UploadDefaults } from '@/components/versions-panel';
 import { requireUser } from '@/lib/auth';
 import { listReleases, type ReleaseKind, type ReleaseView } from '@/lib/releases';
-import { gcp, vercelSettings } from '@/lib/settings';
+import { server, vercelSettings } from '@/lib/settings';
 import { findStore } from '@/lib/stores';
 import { getStoreTheme } from '@/lib/themes';
 import { nextVersion } from '@/lib/upload-release';
@@ -56,7 +56,7 @@ export default async function VersionsPage({ params }: { params: Promise<{ id: s
           (release.layout === 'standalone' || release.themes.includes(store.theme)),
       )}
       gitBranch={vercelSettings.repo() ? vercelSettings.branch() : null}
-      referenceService={gcp.referenceService()}
+      referenceService={server.image() ?? 'BACKEND_IMAGE not set'}
       busy={store.status === 'provisioning' || store.status === 'deleting'}
       uploads={{ backend: uploadDefaults('backend'), storefront: uploadDefaults('storefront') }}
     />

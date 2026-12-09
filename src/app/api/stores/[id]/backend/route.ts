@@ -8,7 +8,7 @@ const schema = z.object({
 });
 
 /**
- * The state of the store's backend container, as Cloud Run reports it right now.
+ * The state of the store's backend container, as Docker reports it right now.
  * `?probe=1` also checks that the store answers; the page uses it while waiting for a
  * container to start (it wakes a sleeping container, so it is not the default).
  */
@@ -22,7 +22,7 @@ export function GET(request: Request, context: { params: Promise<{ id: string }>
   });
 }
 
-// An action waits for Cloud Run to finish the change (up to 40 seconds).
+// An action waits for the container to finish the change (up to 40 seconds).
 export const maxDuration = 60;
 
 /** Pause, resume or restart the store's backend container. */

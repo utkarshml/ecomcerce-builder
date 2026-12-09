@@ -1,17 +1,17 @@
-import { decrypt, encrypt } from './crypto';
+import { decrypt, encrypt, sha256 } from './crypto';
 import { query } from './db';
-import * as google from './provision/google';
+import * as runtime from './provision/runtime';
 import { envSecretName, resourceNames } from './provision/names';
 import type { StoreRow } from './stores';
 
 /**
  * A shop's own environment variables, on top of the ones the builder manages itself.
- * They live in the builder (encrypted) and are written to Cloud Run (backend) or Vercel
+ * They live in the builder (encrypted) and are written to the backend container or Vercel
  * (storefront) whenever the shop is deployed or the team applies a change, so they
  * survive every redeploy and version change.
  *
- * Backend variables marked secret are stored in Secret Manager and only referenced by
- * the container; the others are plain container variables.
+ * Backend variables marked secret are kept in the encrypted secret store and read when
+ * the container starts; the others are plain container variables.
  */
 
 export type EnvTarget = 'backend' | 'storefront';
@@ -31,6 +31,7 @@ export const MANAGED_ENV: Record<EnvTarget, ReadonlySet<string>> = {
     'ADMIN_CORS',
     'AUTH_CORS',
     'RESTARTED_AT',
+    'CONFIG_FINGERPRINT',
     'PORT',
     'NODE_ENV',
   ]),
@@ -143,7 +144,7 @@ export async function writeEnv(
 
   for (const { name, value, secret } of writes) {
     if (target === 'backend' && secret) {
-      await google.putSecret(envSecretName(store.slug, name), value, {
+      await runtime.putSecret(envSecretName(store.slug, name), value, {
         labels: { store: store.slug },
       });
     }
@@ -160,7 +161,7 @@ export async function writeEnv(
       name,
     ]);
     if (target === 'backend' && current.get(name)?.secret) {
-      await google.deleteSecret(envSecretName(store.slug, name)).catch(() => false);
+      await runtime.deleteSecret(envSecretName(store.slug, name)).catch(() => false);
     }
   }
 }
@@ -188,25 +189,36 @@ export async function replaceCustomEnv(
 }
 
 /** Environment of the store's backend service and setup job: the builder's own variables plus the shop's. */
-export async function backendEnv(store: StoreRow): Promise<google.EnvVar[]> {
+export async function backendEnv(store: StoreRow): Promise<runtime.EnvVar[]> {
   const names = resourceNames(store.slug);
   const own = await listEnvRows(store.id, 'backend');
+  // Secrets are passed by name, so a new database URL or Redis URL would look like no
+  // change at all. This hash of their values (never the values) makes it one, and the
+  // backend restarts with them.
+  const fingerprint = sha256(
+    JSON.stringify([
+      decrypt(store.database_url_enc),
+      store.database_ca_cert ?? '',
+      ...own.filter((row) => row.secret).map((row) => [row.name, row.value]),
+    ]),
+  ).slice(0, 16);
   return [
-    google.secretEnv('DATABASE_URL', names.databaseUrlSecret),
+    runtime.plainEnv('CONFIG_FINGERPRINT', fingerprint),
+    runtime.secretEnv('DATABASE_URL', names.databaseUrlSecret),
     ...(store.database_ca_cert
-      ? [google.secretEnv('DATABASE_CA_CERT', names.databaseCaSecret)]
+      ? [runtime.secretEnv('DATABASE_CA_CERT', names.databaseCaSecret)]
       : []),
-    google.secretEnv('JWT_SECRET', names.jwtSecret),
-    google.secretEnv('COOKIE_SECRET', names.cookieSecret),
-    google.plainEnv('DATABASE_POOL_MAX', '6'),
-    google.plainEnv('DATABASE_POOL_MIN', '2'),
+    runtime.secretEnv('JWT_SECRET', names.jwtSecret),
+    runtime.secretEnv('COOKIE_SECRET', names.cookieSecret),
+    runtime.plainEnv('DATABASE_POOL_MAX', '6'),
+    runtime.plainEnv('DATABASE_POOL_MIN', '2'),
     // Available to migration and seed scripts, so they can set up data that fits the theme.
-    google.plainEnv('STORE_NAME', store.name),
-    google.plainEnv('STORE_THEME', store.theme),
+    runtime.plainEnv('STORE_NAME', store.name),
+    runtime.plainEnv('STORE_THEME', store.theme),
     ...own.map((row) =>
       row.secret
-        ? google.secretEnv(row.name, envSecretName(store.slug, row.name))
-        : google.plainEnv(row.name, row.value),
+        ? runtime.secretEnv(row.name, envSecretName(store.slug, row.name))
+        : runtime.plainEnv(row.name, row.value),
     ),
   ];
 }
@@ -228,15 +240,15 @@ export function corsEnv(
 }
 
 /** The CORS variables a running service has now, so an update does not drop them. */
-export function corsFrom(service: google.RunService): google.EnvVar[] {
+export function corsFrom(service: runtime.RunService): runtime.EnvVar[] {
   return (service.template.containers[0]?.env ?? []).filter((entry) =>
     ['STORE_CORS', 'ADMIN_CORS', 'AUTH_CORS'].includes(entry.name),
   );
 }
 
 /** Order-insensitive comparison of two environments. */
-export function sameEnv(a: google.EnvVar[], b: google.EnvVar[]): boolean {
-  const key = (env: google.EnvVar[]) =>
+export function sameEnv(a: runtime.EnvVar[], b: runtime.EnvVar[]): boolean {
+  const key = (env: runtime.EnvVar[]) =>
     JSON.stringify(
       env
         .filter((entry) => entry.name !== 'RESTARTED_AT')

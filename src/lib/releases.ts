@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { normalizeProject, readArchive, sha1, writeTarGz, type ArchiveFile } from './archive';
 import { query } from './db';
-import * as google from './provision/google';
-import { gcp } from './settings';
+import * as runtime from './provision/runtime';
+import { server } from './settings';
 import { STORE_THEMES } from './themes';
 
 /**
@@ -10,7 +10,7 @@ import { STORE_THEMES } from './themes';
  * instead of whatever a Git branch holds, so a shop only changes when the team deploys
  * another release to it.
  *
- * - A backend release is built into a container image on Cloud Build.
+ * - A backend release is built into a container image on this server (docker build).
  * - A frontend (storefront) release is kept as an archive and sent to Vercel as files.
  *
  * Two layouts are understood: a standalone project (one theme's frontend, or one
@@ -72,8 +72,7 @@ export class ReleaseError extends Error {}
 const ARCHIVE_TYPES = { 'tar.gz': 'application/gzip', zip: 'application/zip' } as const;
 export type ArchiveFormat = keyof typeof ARCHIVE_TYPES;
 
-const buildLogsUrl = (buildId: string) =>
-  `https://console.cloud.google.com/cloud-build/builds/${buildId}?project=${gcp.project()}`;
+const buildLogsUrl = (releaseId: string) => `/api/releases/${releaseId}/logs`;
 
 type ReleaseListRow = ReleaseRow & { created_by_email: string | null; used_by: string };
 
@@ -87,7 +86,7 @@ function toView(row: ReleaseListRow): ReleaseView {
     detail: row.detail,
     sizeBytes: row.size_bytes === null ? null : Number(row.size_bytes),
     image: row.image,
-    logsUrl: row.build_id ? buildLogsUrl(row.build_id) : null,
+    logsUrl: row.build_id ? buildLogsUrl(row.id) : null,
     themes: row.info?.themes ?? [],
     layout: row.info?.layout ?? 'monorepo',
     appName: row.info?.app?.name ?? null,
@@ -143,7 +142,7 @@ async function updateRelease(
 
 /**
  * Registers a release and opens an upload for its archive. The browser sends the file
- * straight to Cloud Storage at the returned address, then calls `completeRelease`.
+ * to the builder's upload address (stored on this server), then calls `completeRelease`.
  */
 export async function createRelease(input: {
   kind: ReleaseKind;
@@ -152,7 +151,6 @@ export async function createRelease(input: {
   size: number;
   format: ArchiveFormat;
   createdBy: string;
-  origin: string;
 }): Promise<{ release: ReleaseView; uploadUrl: string }> {
   const id = randomUUID();
   // The upload as sent; once checked, a cleaned .tar.gz replaces it.
@@ -162,17 +160,22 @@ export async function createRelease(input: {
      values ($1, $2, $3, $4, $5, $6, $7)`,
     [id, input.kind, input.version, input.notes, objectName, input.size, input.createdBy],
   );
-  try {
-    const uploadUrl = await google.startResumableUpload(gcp.releasesBucket(), objectName, {
-      size: input.size,
-      contentType: ARCHIVE_TYPES[input.format],
-      origin: input.origin,
-    });
-    return { release: (await loadReleaseView(id))!, uploadUrl };
-  } catch (error) {
-    await query('delete from builder_releases where id = $1', [id]);
-    throw error;
-  }
+  return { release: (await loadReleaseView(id))!, uploadUrl: `/api/releases/${id}/upload` };
+}
+
+/** Largest archive accepted; a project without node_modules is a few megabytes. */
+export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+
+/** Stores the archive the browser sends for a release that is waiting for it. */
+export async function receiveUpload(
+  id: string,
+  body: ReadableStream<Uint8Array>,
+): Promise<void> {
+  const release = await findRelease(id);
+  if (!release) throw new ReleaseError('Release not found.');
+  if (release.status !== 'uploading') throw new ReleaseError('This release has been uploaded already.');
+  const announced = Number(release.size_bytes ?? MAX_UPLOAD_BYTES);
+  await runtime.receiveObject(release.object_name, body, Math.min(announced, MAX_UPLOAD_BYTES));
 }
 
 // Archives are read again for every storefront deploy; keep the last few in memory.
@@ -185,7 +188,7 @@ export async function releaseFiles(
   const cached = archiveCache.get(release.id);
   if (cached) return cached;
   const files = readArchive(
-    await google.downloadObject(gcp.releasesBucket(), release.object_name),
+    await runtime.downloadObject(release.object_name),
   ).map((file) => ({ ...file, sha: sha1(file.data) }));
   archiveCache.set(release.id, files);
   while (archiveCache.size > 3) archiveCache.delete(archiveCache.keys().next().value!);
@@ -236,7 +239,7 @@ function inspect(
       info: { files: files.length, layout: 'monorepo' },
       dockerfile: MONOREPO_BACKEND_DOCKERFILE,
       detail:
-        'Building the backend image (from the monorepo archive) on Cloud Build. This takes a few minutes.',
+        'Building the backend image (from the monorepo archive) on this server. This takes a few minutes.',
     };
   }
 
@@ -278,7 +281,7 @@ function inspect(
   return {
     info: { files: files.length, layout: 'standalone', app },
     dockerfile: 'Dockerfile',
-    detail: `Building the image for “${name}” on Cloud Build. This takes a few minutes.`,
+    detail: `Building the image for “${name}” on this server. This takes a few minutes.`,
   };
 }
 
@@ -293,7 +296,7 @@ export async function completeRelease(id: string): Promise<ReleaseView> {
   if (!release) throw new ReleaseError('Release not found.');
   if (release.status !== 'uploading') return (await loadReleaseView(id))!;
 
-  const object = await google.getObjectInfo(gcp.releasesBucket(), release.object_name);
+  const object = await runtime.getObjectInfo(release.object_name);
   if (!object) throw new ReleaseError('The upload has not finished. Upload the file again.');
   const fail = async (detail: string) => {
     await updateRelease(id, { status: 'failed', detail, size_bytes: String(object.size) });
@@ -303,7 +306,7 @@ export async function completeRelease(id: string): Promise<ReleaseView> {
   let files: ArchiveFile[];
   try {
     files = normalizeProject(
-      readArchive(await google.downloadObject(gcp.releasesBucket(), release.object_name)),
+      readArchive(await runtime.downloadObject(release.object_name)),
     );
   } catch (error) {
     return fail((error as Error).message);
@@ -323,9 +326,9 @@ export async function completeRelease(id: string): Promise<ReleaseView> {
   }
 
   const cleanName = `builder-releases/${release.kind}/${id}.tar.gz`;
-  await google.uploadObject(gcp.releasesBucket(), cleanName, writeTarGz(files), 'application/gzip');
+  await runtime.uploadObject(cleanName, writeTarGz(files));
   if (cleanName !== release.object_name)
-    await google.deleteObject(gcp.releasesBucket(), release.object_name).catch(() => false);
+    await runtime.deleteObject(release.object_name).catch(() => false);
   await query('update builder_releases set object_name = $2 where id = $1', [id, cleanName]);
   archiveCache.set(
     id,
@@ -342,11 +345,10 @@ export async function completeRelease(id: string): Promise<ReleaseView> {
     return (await loadReleaseView(id))!;
   }
 
-  const buildId = await google.startImageBuild({
-    bucket: gcp.releasesBucket(),
+  const buildId = await runtime.startImageBuild({
     object: cleanName,
     dockerfile: found.dockerfile!,
-    image: `${gcp.imageRepository()}:release-${id.slice(0, 8)}`,
+    image: `${server.imageRepository()}:release-${id.slice(0, 8)}`,
   });
   await updateRelease(id, {
     status: 'building',
@@ -365,10 +367,10 @@ export async function refreshRelease(id: string): Promise<ReleaseView | null> {
   const release = await findRelease(id);
   if (!release) return null;
   if (release.status === 'building' && release.build_id) {
-    const build = await google.getBuild(release.build_id);
+    const build = await runtime.getBuild(release.build_id);
     if (build.status === 'SUCCESS') {
-      // Pin the exact image that was built, so the tag moving later cannot change a shop.
-      const digest = build.results?.images?.[0]?.digest;
+      // Each release gets its own tag, which never moves to other code.
+      const built = build.results?.images?.[0]?.name;
       const minutes =
         build.startTime && build.finishTime
           ? Math.max(
@@ -378,9 +380,7 @@ export async function refreshRelease(id: string): Promise<ReleaseView | null> {
           : null;
       await updateRelease(id, {
         status: 'ready',
-        image: digest
-          ? `${gcp.imageRepository()}@${digest}`
-          : `${gcp.imageRepository()}:release-${id.slice(0, 8)}`,
+        image: built ?? `${server.imageRepository()}:release-${id.slice(0, 8)}`,
         detail: `Image built${minutes ? ` in ${minutes} min` : ''}.`,
       });
     } else if (build.status && FAILED_BUILD.has(build.status)) {
@@ -393,7 +393,7 @@ export async function refreshRelease(id: string): Promise<ReleaseView | null> {
   return loadReleaseView(id);
 }
 
-/** Removes a release no shop runs, with its archive. Built images stay in Artifact Registry. */
+/** Removes a release no shop runs, with its archive and its image. */
 export async function deleteRelease(id: string): Promise<void> {
   const release = await findRelease(id);
   if (!release) return;
@@ -403,7 +403,8 @@ export async function deleteRelease(id: string): Promise<void> {
   );
   if (Number(used[0].count) > 0)
     throw new ReleaseError('Shops still run this release. Move them to another release first.');
-  await google.deleteObject(gcp.releasesBucket(), release.object_name).catch(() => false);
+  await runtime.deleteObject(release.object_name).catch(() => false);
+  if (release.image) await runtime.deleteImage(release.image);
   archiveCache.delete(id);
   await query('delete from builder_releases where id = $1', [id]);
 }

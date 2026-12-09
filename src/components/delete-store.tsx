@@ -9,7 +9,7 @@ import { Button, Card, Input, Notice } from './ui';
 
 /**
  * Deletes a store after the owner types its address back. Removing the container takes
- * a little while on Cloud Run, so the component keeps calling the server until
+ * a little while, so the component keeps calling the server until
  * everything is gone, then returns to the store list.
  */
 export function DeleteStore({

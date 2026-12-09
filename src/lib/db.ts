@@ -99,6 +99,15 @@ create table if not exists builder_store_env (
 -- (that plus demo products, customers and reviews) or 'none'.
 alter table builder_stores add column if not exists catalog text not null default 'markets';
 
+-- The shop's database number on this server's shared Redis (null = none, or its own Redis).
+-- Database 0 is never handed out; each number belongs to one shop at a time.
+alter table builder_stores add column if not exists redis_db int;
+create unique index if not exists builder_stores_redis_db on builder_stores (redis_db) where redis_db is not null;
+
+-- A database move in progress: where the shop's data comes from, so the setup machinery can
+-- copy it (and put the shop back on the old database if the copy fails).
+alter table builder_stores add column if not exists pending_move jsonb;
+
 create table if not exists builder_store_steps (
   store_id uuid not null references builder_stores(id) on delete cascade,
   key text not null,

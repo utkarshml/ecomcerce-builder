@@ -153,7 +153,7 @@ export function ReleasesManager({ initial }: { initial: ReleaseView[] }) {
                 disabled={uploading}
               >
                 <option value="storefront">Frontend (built on Vercel)</option>
-                <option value="backend">Backend (built on Cloud Build)</option>
+                <option value="backend">Backend (built on this server)</option>
               </Select>
             </Field>
             <Field label="Version" hint="A name the team will recognise, e.g. 1.4.0.">

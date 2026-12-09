@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { api, errorMessage } from '@/lib/client';
 import type { EnvTarget, EnvView } from '@/lib/env';
 import type { ServicesView } from '@/lib/services';
+import { DatabasePanel, type DatabaseInfo } from './database-panel';
 import { EnvEditor } from './env-editor';
 import { ServicesPanel } from './services-panel';
 import { Button, Card, Notice } from './ui';
@@ -14,12 +15,14 @@ interface Props {
   storeId: string;
   services: ServicesView;
   env: EnvView;
+  database: DatabaseInfo;
+  servers: Array<{ id: string; name: string; host: string }>;
   /** Restarting and redeploying need a finished setup and no deploy in progress. */
   canApply: boolean;
 }
 
 /** File storage, Redis and environment variables of one shop, plus applying them. */
-export function EnvironmentPage({ storeId, services, env, canApply }: Props) {
+export function EnvironmentPage({ storeId, services, env, database, servers, canApply }: Props) {
   const router = useRouter();
   const [changed, setChanged] = useState<Record<EnvTarget, boolean>>({
     backend: false,
@@ -47,6 +50,7 @@ export function EnvironmentPage({ storeId, services, env, canApply }: Props) {
 
   return (
     <div className="space-y-6">
+      <DatabasePanel storeId={storeId} current={database} servers={servers} canApply={canApply} />
       <ServicesPanel storeId={storeId} initial={services} onSaved={mark('backend')} />
       <EnvEditor storeId={storeId} target="backend" initial={env} onSaved={mark('backend')} />
       <EnvEditor storeId={storeId} target="storefront" initial={env} onSaved={mark('storefront')} />

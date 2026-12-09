@@ -1,6 +1,4 @@
-// The presets entry has no React code, so the builder (React 19) can read the
-// colours without pulling in the theme package's React 18 components.
-import { getThemePreset } from '@framework/theme/presets';
+import { getThemePreset } from './theme-presets';
 
 /**
  * The themes an owner can pick. Each one is a storefront app in this repository

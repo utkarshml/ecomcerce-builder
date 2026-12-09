@@ -6,13 +6,13 @@ import { listDatabaseServers } from '@/lib/database-servers';
 import { PROVISION_STEPS } from '@/lib/provision/steps';
 import { BACKEND_REGIONS, isBackendRegion } from '@/lib/regions';
 import { listReleases } from '@/lib/releases';
-import { gcp } from '@/lib/settings';
+import { server } from '@/lib/settings';
 
 export const metadata = { title: 'Create store · Store Builder' };
 
 export default async function NewStorePage() {
   await requireUser();
-  const preferredRegion = gcp.defaultRegion();
+  const preferredRegion = server.defaultRegion();
   const releases = await listReleases();
 
   return (
@@ -42,7 +42,7 @@ export default async function NewStorePage() {
             release.kind === 'backend' &&
             (release.status === 'ready' || release.status === 'building'),
         )}
-        referenceService={gcp.referenceService()}
+        referenceService={server.image() ?? 'BACKEND_IMAGE not set'}
       />
     </div>
   );
